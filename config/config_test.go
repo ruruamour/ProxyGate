@@ -99,3 +99,61 @@ func TestDefaultConfigDisablesLocalAuthBypassByDefault(t *testing.T) {
 		t.Fatal("DefaultConfig() LocalAuthBypass = true, want false by default")
 	}
 }
+
+func TestGeoFilterHelpers(t *testing.T) {
+	if got := ExtractCountryCode("US Los Angeles"); got != "US" {
+		t.Fatalf("ExtractCountryCode(US Los Angeles) = %q, want US", got)
+	}
+	if got := ExtractCountryCode("UNKNOWN"); got != "" {
+		t.Fatalf("ExtractCountryCode(UNKNOWN) = %q, want empty", got)
+	}
+
+	blacklist := &Config{BlockedCountries: []string{"cn", " RU "}}
+	if blacklist.IsLocationAllowed("CN Beijing") {
+		t.Fatal("blacklist allowed CN Beijing")
+	}
+	if blacklist.IsLocationAllowed("ru") {
+		t.Fatal("blacklist allowed ru")
+	}
+	if !blacklist.IsLocationAllowed("US Seattle") {
+		t.Fatal("blacklist rejected US Seattle")
+	}
+	if !blacklist.IsLocationAllowed("UNKNOWN") {
+		t.Fatal("blacklist rejected UNKNOWN")
+	}
+
+	whitelist := &Config{
+		AllowedCountries: []string{"us", "JP"},
+		BlockedCountries: []string{"US"}, // whitelist takes precedence
+	}
+	if !whitelist.IsLocationAllowed("US Seattle") {
+		t.Fatal("whitelist rejected US Seattle")
+	}
+	if whitelist.IsLocationAllowed("DE Frankfurt") {
+		t.Fatal("whitelist allowed DE Frankfurt")
+	}
+	if whitelist.IsLocationAllowed("UNKNOWN") {
+		t.Fatal("whitelist allowed UNKNOWN")
+	}
+}
+
+func TestSaveEmptyGeoFilterOverridesEnvOnReload(t *testing.T) {
+	previous := globalCfg.Load()
+	t.Cleanup(func() {
+		globalCfg.Store(previous)
+	})
+
+	t.Setenv("DATA_DIR", t.TempDir())
+	t.Setenv("BLOCKED_COUNTRIES", "CN")
+
+	cfg := DefaultConfig()
+	cfg.BlockedCountries = nil
+	if err := Save(cfg); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+
+	reloaded := Load()
+	if len(reloaded.BlockedCountries) != 0 {
+		t.Fatalf("Load() BlockedCountries = %v, want empty after explicit clear", reloaded.BlockedCountries)
+	}
+}

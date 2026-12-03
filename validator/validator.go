@@ -62,6 +62,13 @@ var httpsTestTargets = []string{
 // checkHTTPSConnect 通过 HTTP 代理实际访问一个随机 HTTPS 网站，验证 CONNECT 隧道是否可用
 // 首次失败会换一个目标重试一次，避免目标网站偶尔抽风导致误杀
 func checkHTTPSConnect(proxyAddr string, timeout time.Duration) bool {
+	return checkHTTPSConnectContext(context.Background(), proxyAddr, timeout)
+}
+
+func checkHTTPSConnectContext(ctx context.Context, proxyAddr string, timeout time.Duration) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	proxyURL, err := url.Parse(fmt.Sprintf("http://%s", proxyAddr))
 	if err != nil {
 		return false
@@ -79,8 +86,15 @@ func checkHTTPSConnect(proxyAddr string, timeout time.Duration) bool {
 	start := int(time.Now().UnixNano() % int64(len(httpsTestTargets)))
 
 	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return false
+		}
 		idx := (start + attempt) % len(httpsTestTargets)
-		resp, err := client.Get(httpsTestTargets[idx])
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpsTestTargets[idx], nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			continue
 		}
@@ -98,6 +112,13 @@ func checkHTTPSConnect(proxyAddr string, timeout time.Duration) bool {
 }
 
 func checkReachability(client *http.Client, targets []string, attempts int, accept func(int) bool) (bool, time.Duration) {
+	return checkReachabilityContext(context.Background(), client, targets, attempts, accept)
+}
+
+func checkReachabilityContext(ctx context.Context, client *http.Client, targets []string, attempts int, accept func(int) bool) (bool, time.Duration) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(targets) == 0 {
 		return false, 0
 	}
@@ -110,16 +131,12 @@ func checkReachability(client *http.Client, targets []string, attempts int, acce
 
 	start := int(time.Now().UnixNano() % int64(len(targets)))
 	for attempt := 0; attempt < attempts; attempt++ {
-		target := targets[(start+attempt)%len(targets)]
-		began := time.Now()
-		resp, err := client.Get(target)
-		latency := time.Since(began)
-		if err != nil {
-			continue
+		if ctx.Err() != nil {
+			return false, 0
 		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if accept(resp.StatusCode) {
+		target := targets[(start+attempt)%len(targets)]
+		ok, latency := probeTargetContext(ctx, client, target, accept)
+		if ok {
 			return true, latency
 		}
 	}
@@ -128,13 +145,25 @@ func checkReachability(client *http.Client, targets []string, attempts int, acce
 }
 
 func probeTarget(client *http.Client, target string, accept func(int) bool) (bool, time.Duration) {
+	return probeTargetContext(context.Background(), client, target, accept)
+}
+
+func probeTargetContext(ctx context.Context, client *http.Client, target string, accept func(int) bool) (bool, time.Duration) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return false, 0
 	}
 
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return false, 0
+	}
+
 	began := time.Now()
-	resp, err := client.Get(target)
+	resp, err := client.Do(req)
 	latency := time.Since(began)
 	if err != nil {
 		return false, latency
@@ -255,7 +284,10 @@ func (v *Validator) ValidateStreamContext(ctx context.Context, proxies []storage
 				defer wg.Done()
 				defer func() { <-sem }()
 
-				valid, latency, exitIP, exitLocation := v.ValidateOne(px)
+				valid, latency, exitIP, exitLocation := v.ValidateOneContext(ctx, px)
+				if ctx.Err() != nil {
+					return
+				}
 				result := Result{Proxy: px, Valid: valid, Latency: latency, ExitIP: exitIP, ExitLocation: exitLocation}
 
 				select {
@@ -274,6 +306,18 @@ func (v *Validator) ValidateStreamContext(ctx context.Context, proxies []storage
 
 // ValidateOne 验证单个代理是否可用，返回是否有效、延迟、出口IP和地理位置
 func (v *Validator) ValidateOne(p storage.Proxy) (bool, time.Duration, string, string) {
+	return v.ValidateOneContext(context.Background(), p)
+}
+
+// ValidateOneContext 验证单个代理是否可用，支持外部 context 取消。
+func (v *Validator) ValidateOneContext(ctx context.Context, p storage.Proxy) (bool, time.Duration, string, string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false, 0, "", ""
+	}
+
 	var client *http.Client
 	var cleanup func()
 	var err error
@@ -296,16 +340,16 @@ func (v *Validator) ValidateOne(p storage.Proxy) (bool, time.Duration, string, s
 	}
 
 	primaryTarget, fallbackTargets := splitValidationTargets(v.validateURL, v.cfg)
-	ok, latency := probeTarget(client, primaryTarget, func(code int) bool {
+	ok, latency := probeTargetContext(ctx, client, primaryTarget, func(code int) bool {
 		return code >= 200 && code < 500
 	})
-	if !ok && len(fallbackTargets) > 0 {
+	if !ok && ctx.Err() == nil && len(fallbackTargets) > 0 {
 		// 仅用 fallback 兜底“可用性”，不让不同目标站点的 RTT 混入延迟分数。
-		ok, _ = checkReachability(client, fallbackTargets, validationAttempts(fallbackTargets), func(code int) bool {
+		ok, _ = checkReachabilityContext(ctx, client, fallbackTargets, validationAttempts(fallbackTargets), func(code int) bool {
 			return code >= 200 && code < 500
 		})
 	}
-	if !ok {
+	if !ok || ctx.Err() != nil {
 		return false, latency, "", ""
 	}
 
@@ -322,7 +366,7 @@ func (v *Validator) ValidateOne(p storage.Proxy) (bool, time.Duration, string, s
 
 	// HTTP 代理额外检测：必须支持 HTTPS CONNECT 隧道
 	if p.Protocol == "http" {
-		if !checkHTTPSConnect(p.Address, v.timeout) {
+		if !checkHTTPSConnectContext(ctx, p.Address, v.timeout) {
 			return false, latency, exitIP, exitLocation
 		}
 	}

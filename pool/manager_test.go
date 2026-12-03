@@ -110,3 +110,73 @@ func TestGetStatusUsesFreePoolScopeInMixedMode(t *testing.T) {
 		t.Fatalf("status.State = %q, want %q when free pool is short on both protocols", status.State, "critical")
 	}
 }
+
+func TestTryAddProxyAndApplyGeoFilter(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.BlockedCountries = []string{"CN"}
+	cfg.PoolMaxSize = 10
+	cfg.PoolHTTPRatio = 0.5
+	cfg.PoolMinPerProtocol = 1
+
+	mgr, store := newTestManager(t, cfg)
+
+	if added, reason := mgr.TryAddProxy(storage.Proxy{
+		Address:      "198.51.100.30:8080",
+		Protocol:     "http",
+		ExitIP:       "203.0.113.30",
+		ExitLocation: "CN Beijing",
+		Latency:      120,
+	}); added || reason != "geo_blocked" {
+		t.Fatalf("TryAddProxy(CN) = (%v, %q), want (false, geo_blocked)", added, reason)
+	}
+
+	// Seed already-pooled proxies violating geo filter and verify ApplyGeoFilter cleans them
+	_ = store.AddProxyWithSource("198.51.100.31:8080", "http", "free")
+	_ = store.UpdateExitInfo("198.51.100.31:8080", "203.0.113.31", "CN Shanghai", 100)
+	_ = store.AddProxyWithSource("198.51.100.32:8080", "http", "free")
+	_ = store.UpdateExitInfo("198.51.100.32:8080", "203.0.113.32", "US Seattle", 100)
+
+	subID, err := store.AddSubscription("geo-sub", "", "https://example.com/sub", "", "auto", 60)
+	if err != nil {
+		t.Fatalf("AddSubscription() error = %v", err)
+	}
+	_ = store.AddProxyWithSource("127.0.0.1:20010", "socks5", "custom", subID)
+	_ = store.EnableProxy("127.0.0.1:20010")
+	_ = store.UpdateExitInfo("127.0.0.1:20010", "203.0.113.33", "CN Shenzhen", 80)
+
+	deleted, disabled := mgr.ApplyGeoFilter()
+	if deleted != 1 || disabled != 1 {
+		t.Fatalf("ApplyGeoFilter() = (%d, %d), want (1, 1)", deleted, disabled)
+	}
+	if count, _ := store.Count(); count != 1 {
+		t.Fatalf("free count after ApplyGeoFilter = %d, want 1", count)
+	}
+	if customCount, _ := store.CountBySource("custom"); customCount != 0 {
+		t.Fatalf("active custom count after ApplyGeoFilter = %d, want 0", customCount)
+	}
+}
+
+func TestAdjustForConfigChangeTrimsExcessSlots(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.PoolMaxSize = 4
+	cfg.PoolHTTPRatio = 0.5
+	cfg.PoolMinPerProtocol = 1
+
+	mgr, store := newTestManager(t, cfg)
+
+	for i, latency := range []int{100, 200, 300, 400} {
+		addr := "198.51.100.4" + string(rune('0'+i)) + ":8080"
+		_ = store.AddProxyWithSource(addr, "http", "free")
+		_ = store.UpdateExitInfo(addr, addr, "US Seattle", latency)
+	}
+
+	mgr.AdjustForConfigChange(10, 0.5)
+
+	httpCount, err := store.CountByProtocol("http")
+	if err != nil {
+		t.Fatalf("CountByProtocol(http) error = %v", err)
+	}
+	if httpCount != 2 {
+		t.Fatalf("http count after shrink = %d, want 2", httpCount)
+	}
+}

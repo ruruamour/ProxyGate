@@ -424,8 +424,12 @@ func (s *Server) buildClient(p *storage.Proxy) (*http.Client, error) {
 		if err != nil {
 			return nil, err
 		}
-		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialer.Dial(network, addr)
+		if ctxDialer, ok := dialer.(proxy.ContextDialer); ok {
+			transport.DialContext = ctxDialer.DialContext
+		} else {
+			transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return dialer.Dial(network, addr)
+			}
 		}
 		client = &http.Client{Transport: transport, Timeout: timeout}
 	default:
@@ -484,6 +488,7 @@ func buildOutgoingRequest(r *http.Request, bodyBytes []byte, bodyReplayable bool
 	}
 	req.Header = r.Header.Clone()
 	req.Header.Del("Proxy-Connection")
+	req.Header.Del("Proxy-Authorization")
 	req.Host = r.Host
 	req.TransferEncoding = append([]string(nil), r.TransferEncoding...)
 

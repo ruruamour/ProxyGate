@@ -160,17 +160,26 @@ func (m *Manager) NeedsFetchQuick(status *PoolStatus) bool {
 
 // TryAddProxy 尝试将代理加入池子
 func (m *Manager) TryAddProxy(p storage.Proxy) (bool, string) {
+	cfg := m.currentConfig()
+
 	// 订阅代理直接入池，不受 slot 限制
 	if p.Source == "custom" {
 		if err := m.storage.AddProxyWithSource(p.Address, p.Protocol, "custom"); err != nil {
 			return false, "db_error"
 		}
 		m.storage.UpdateExitInfo(p.Address, p.ExitIP, p.ExitLocation, p.Latency)
+		if cfg != nil && !cfg.IsLocationAllowed(p.ExitLocation) {
+			m.storage.DisableProxy(p.Address)
+			return false, "geo_blocked"
+		}
 		log.Printf("[pool] ✅ 订阅代理入池: %s (%s) %dms %s", p.Address, p.Protocol, p.Latency, p.ExitLocation)
 		return true, "added_custom"
 	}
 
-	cfg := m.currentConfig()
+	if cfg != nil && !cfg.IsLocationAllowed(p.ExitLocation) {
+		return false, "geo_blocked"
+	}
+
 	httpSlots, socks5Slots := cfg.CalculateSlots()
 	httpCount, _ := m.storage.CountByProtocol("http")
 	socks5Count, _ := m.storage.CountByProtocol("socks5")
@@ -243,6 +252,46 @@ func (m *Manager) tryReplace(newProxy storage.Proxy) (bool, string) {
 	return false, "not_better"
 }
 
+// ApplyGeoFilter 按当前地理过滤规则清理已入池代理（免费删除，订阅禁用）。
+func (m *Manager) ApplyGeoFilter() (int64, int64) {
+	cfg := m.currentConfig()
+	if cfg == nil {
+		return 0, 0
+	}
+
+	if allowed := config.NormalizeCountryCodes(cfg.AllowedCountries); len(allowed) > 0 {
+		deleted, err := m.storage.DeleteNotAllowedCountries(allowed)
+		if err != nil {
+			log.Printf("[pool] 白名单清理免费代理失败: %v", err)
+		}
+		disabled, err := m.storage.DisableNotAllowedCountries(allowed)
+		if err != nil {
+			log.Printf("[pool] 白名单禁用订阅代理失败: %v", err)
+		}
+		if deleted > 0 || disabled > 0 {
+			log.Printf("[pool] 🧹 地理白名单 %v 生效：删除 %d 个免费代理，禁用 %d 个订阅代理", allowed, deleted, disabled)
+		}
+		return deleted, disabled
+	}
+
+	if blocked := config.NormalizeCountryCodes(cfg.BlockedCountries); len(blocked) > 0 {
+		deleted, err := m.storage.DeleteBlockedCountries(blocked)
+		if err != nil {
+			log.Printf("[pool] 黑名单清理免费代理失败: %v", err)
+		}
+		disabled, err := m.storage.DisableBlockedCountries(blocked)
+		if err != nil {
+			log.Printf("[pool] 黑名单禁用订阅代理失败: %v", err)
+		}
+		if deleted > 0 || disabled > 0 {
+			log.Printf("[pool] 🧹 地理黑名单 %v 生效：删除 %d 个免费代理，禁用 %d 个订阅代理", blocked, deleted, disabled)
+		}
+		return deleted, disabled
+	}
+
+	return 0, 0
+}
+
 // AdjustForConfigChange 配置变更后调整池子
 func (m *Manager) AdjustForConfigChange(oldSize int, oldRatio float64) {
 	cfg := m.currentConfig()
@@ -253,18 +302,25 @@ func (m *Manager) AdjustForConfigChange(oldSize int, oldRatio float64) {
 	log.Printf("[pool] 配置变更: 容量 %d→%d, HTTP槽位 %d→%d, SOCKS5槽位 %d→%d",
 		oldSize, cfg.PoolMaxSize, oldHTTP, newHTTP, oldSOCKS5, newSOCKS5)
 
-	// 如果槽位减少且当前超标，标记超标的为替换候选
+	// 如果槽位减少且当前超标，直接裁剪延迟最高/失败最多的超额免费代理
 	httpCount, _ := m.storage.CountByProtocol("http")
 	socks5Count, _ := m.storage.CountByProtocol("socks5")
 
 	if httpCount > newHTTP {
 		excess := httpCount - newHTTP
-		log.Printf("[pool] HTTP 超标 %d 个，标记为替换候选", excess)
-		// 这里可以标记延迟高的为候选
+		if trimmed, err := m.storage.TrimWorstFreeProxies("http", excess); err != nil {
+			log.Printf("[pool] 裁剪 HTTP 超标代理失败: %v", err)
+		} else if trimmed > 0 {
+			log.Printf("[pool] 🧹 HTTP 超标 %d 个，已裁剪最慢代理 %d 个", excess, trimmed)
+		}
 	}
 
 	if socks5Count > newSOCKS5 {
 		excess := socks5Count - newSOCKS5
-		log.Printf("[pool] SOCKS5 超标 %d 个，标记为替换候选", excess)
+		if trimmed, err := m.storage.TrimWorstFreeProxies("socks5", excess); err != nil {
+			log.Printf("[pool] 裁剪 SOCKS5 超标代理失败: %v", err)
+		} else if trimmed > 0 {
+			log.Printf("[pool] 🧹 SOCKS5 超标 %d 个，已裁剪最慢代理 %d 个", excess, trimmed)
+		}
 	}
 }

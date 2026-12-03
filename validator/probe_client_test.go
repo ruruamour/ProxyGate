@@ -1,6 +1,7 @@
 package validator
 
 import (
+	"context"
 	"net/http"
 	"testing"
 	"time"
@@ -42,5 +43,32 @@ func TestNewHTTPClientReturnsTransportCleanup(t *testing.T) {
 	}
 	if transport.Proxy == nil {
 		t.Fatal("transport.Proxy = nil")
+	}
+	if transport.DialContext == nil {
+		t.Fatal("transport.DialContext = nil, want bounded dialer")
+	}
+}
+
+func TestNewSOCKS5ClientHonorsCancelledContext(t *testing.T) {
+	client, cleanup, err := newSOCKS5Client("127.0.0.1:1", 5*time.Second)
+	if err != nil {
+		t.Fatalf("newSOCKS5Client() error = %v", err)
+	}
+	defer cleanup()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com", nil)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext() error = %v", err)
+	}
+
+	start := time.Now()
+	if _, err := client.Do(req); err == nil {
+		t.Fatal("client.Do() with cancelled context succeeded, want error")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("cancelled SOCKS5 probe took %v, want immediate return", elapsed)
 	}
 }

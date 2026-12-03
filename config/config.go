@@ -453,8 +453,8 @@ type savedConfig struct {
 	ReplaceThreshold float64 `json:"replace_threshold"`
 
 	// 地理过滤配置
-	BlockedCountries []string `json:"blocked_countries,omitempty"`
-	AllowedCountries []string `json:"allowed_countries,omitempty"`
+	BlockedCountries []string `json:"blocked_countries"`
+	AllowedCountries []string `json:"allowed_countries"`
 
 	// 自定义订阅代理配置
 	CustomProxyMode       string `json:"custom_proxy_mode,omitempty"`
@@ -473,10 +473,20 @@ type savedConfig struct {
 // Save 保存配置到文件，并更新内存配置
 func Save(cfg *Config) error {
 	snapshot := cloneConfig(cfg)
+	snapshot.BlockedCountries = NormalizeCountryCodes(snapshot.BlockedCountries)
+	snapshot.AllowedCountries = NormalizeCountryCodes(snapshot.AllowedCountries)
 	globalCfg.Store(snapshot)
 
 	customPriority := snapshot.CustomPriority
 	customFreePriority := snapshot.CustomFreePriority
+	blockedCountries := snapshot.BlockedCountries
+	if blockedCountries == nil {
+		blockedCountries = []string{}
+	}
+	allowedCountries := snapshot.AllowedCountries
+	if allowedCountries == nil {
+		allowedCountries = []string{}
+	}
 	data, err := json.MarshalIndent(savedConfig{
 		PoolMaxSize:           snapshot.PoolMaxSize,
 		PoolHTTPRatio:         snapshot.PoolHTTPRatio,
@@ -492,8 +502,8 @@ func Save(cfg *Config) error {
 		HealthCheckBatchSize:  snapshot.HealthCheckBatchSize,
 		OptimizeInterval:      snapshot.OptimizeInterval,
 		ReplaceThreshold:      snapshot.ReplaceThreshold,
-		BlockedCountries:      snapshot.BlockedCountries,
-		AllowedCountries:      snapshot.AllowedCountries,
+		BlockedCountries:      blockedCountries,
+		AllowedCountries:      allowedCountries,
 		CustomProxyMode:       snapshot.CustomProxyMode,
 		CustomPriority:        &customPriority,
 		CustomFreePriority:    &customFreePriority,
@@ -541,4 +551,78 @@ func (c *Config) GetLatencyThreshold(poolStatus string) int {
 	default:
 		return c.MaxLatencyMs
 	}
+}
+
+// NormalizeCountryCodes 规范化国家代码列表（去空格、转大写、去重）。
+func NormalizeCountryCodes(codes []string) []string {
+	if len(codes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(codes))
+	normalized := make([]string, 0, len(codes))
+	for _, raw := range codes {
+		code := strings.ToUpper(strings.TrimSpace(raw))
+		if code == "" || code == "UNKNOWN" {
+			continue
+		}
+		if _, ok := seen[code]; ok {
+			continue
+		}
+		seen[code] = struct{}{}
+		normalized = append(normalized, code)
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	return normalized
+}
+
+// ExtractCountryCode 从 exit_location（如 "US Seattle"）提取国家代码；UNKNOWN/空值返回 ""。
+func ExtractCountryCode(exitLocation string) string {
+	fields := strings.Fields(strings.ToUpper(strings.TrimSpace(exitLocation)))
+	if len(fields) == 0 || fields[0] == "UNKNOWN" {
+		return ""
+	}
+	return fields[0]
+}
+
+// HasGeoFilter 返回是否启用了国家白名单或黑名单。
+func (c *Config) HasGeoFilter() bool {
+	if c == nil {
+		return false
+	}
+	return len(NormalizeCountryCodes(c.AllowedCountries)) > 0 || len(NormalizeCountryCodes(c.BlockedCountries)) > 0
+}
+
+// IsLocationAllowed 判断代理出口位置是否符合当前地理过滤规则（白名单优先于黑名单）。
+func (c *Config) IsLocationAllowed(exitLocation string) bool {
+	if c == nil {
+		return true
+	}
+	code := ExtractCountryCode(exitLocation)
+
+	if allowed := NormalizeCountryCodes(c.AllowedCountries); len(allowed) > 0 {
+		if code == "" {
+			return false
+		}
+		for _, a := range allowed {
+			if code == a {
+				return true
+			}
+		}
+		return false
+	}
+
+	if blocked := NormalizeCountryCodes(c.BlockedCountries); len(blocked) > 0 {
+		if code == "" {
+			return true
+		}
+		for _, b := range blocked {
+			if code == b {
+				return false
+			}
+		}
+	}
+
+	return true
 }

@@ -832,9 +832,7 @@ tr:hover{background:rgba(45,106,79,0.03)}
         <div class="form-group" style="grid-column:1/-1">
           <label data-i18n="config.proxy_strategy">出站代理选择策略</label>
           <select id="cfg-custom-mode" class="form-select">
-            <option value="mixed_custom_priority" data-i18n="config.mode_mixed_custom">混合 · 订阅优先</option>
-            <option value="mixed_free_priority" data-i18n="config.mode_mixed_free">混合 · 免费优先</option>
-            <option value="mixed" data-i18n="config.mode_mixed">混合 · 平等</option>
+            <option value="mixed" data-i18n="config.mode_mixed">混合 · 统一池（免费与订阅共同选路）</option>
             <option value="custom_only" data-i18n="config.mode_custom_only">仅订阅代理</option>
             <option value="free_only" data-i18n="config.mode_free_only">仅免费代理</option>
           </select>
@@ -1131,9 +1129,7 @@ const i18n = {
     'config.system_title': '系统设置',
     'config.section_proxy_mode': '代理使用模式',
     'config.proxy_strategy': '出站代理选择策略',
-    'config.mode_mixed_custom': '混合 · 订阅优先（有订阅代理时优先使用，无可用则降级到免费）',
-    'config.mode_mixed_free': '混合 · 免费优先（有免费代理时优先使用，无可用则降级到订阅）',
-    'config.mode_mixed': '混合 · 平等（不区分来源，按延迟/随机选择）',
+    'config.mode_mixed': '混合 · 统一池（免费与订阅不区分来源，按延迟/随机选择）',
     'config.mode_custom_only': '仅订阅代理（只使用订阅导入的代理）',
     'config.mode_free_only': '仅免费代理（只使用公开抓取的代理）',
     'config.section_free_pool': '免费代理池',
@@ -1289,9 +1285,7 @@ const i18n = {
     'config.system_title': 'System Settings',
     'config.section_proxy_mode': 'Proxy Mode',
     'config.proxy_strategy': 'Outbound Proxy Strategy',
-    'config.mode_mixed_custom': 'Mixed · Subscription Priority',
-    'config.mode_mixed_free': 'Mixed · Free Priority',
-    'config.mode_mixed': 'Mixed · Equal (select by latency/random)',
+    'config.mode_mixed': 'Mixed · Unified Pool (select by latency/random)',
     'config.mode_custom_only': 'Subscription Only',
     'config.mode_free_only': 'Free Only',
     'config.section_free_pool': 'Free Proxy Pool',
@@ -1721,16 +1715,10 @@ async function openSettings() {
   document.getElementById('cfg-replace-threshold').value = cfg.replace_threshold;
   document.getElementById('cfg-blocked-countries').value = (cfg.blocked_countries || []).join(',');
   document.getElementById('cfg-allowed-countries').value = (cfg.allowed_countries || []).join(',');
-  // 将 mode + priority 映射到5种模式
   const mode = cfg.custom_proxy_mode || 'mixed';
-  const customPri = cfg.custom_priority === true;
-  const freePri = cfg.custom_free_priority === true;
   let uiMode = 'mixed';
   if (mode === 'custom_only') uiMode = 'custom_only';
   else if (mode === 'free_only') uiMode = 'free_only';
-  else if (mode === 'mixed' && customPri) uiMode = 'mixed_custom_priority';
-  else if (mode === 'mixed' && freePri) uiMode = 'mixed_free_priority';
-  else uiMode = 'mixed';
   document.getElementById('cfg-custom-mode').value = uiMode;
   document.getElementById('cfg-custom-probe').value = cfg.custom_probe_interval || 10;
   document.getElementById('cfg-custom-refresh').value = cfg.custom_refresh_interval || 60;
@@ -1764,13 +1752,8 @@ async function saveConfig() {
       if (m === 'free_only') return 'free_only';
       return 'mixed';
     })(),
-    custom_priority: (() => {
-      const m = document.getElementById('cfg-custom-mode').value;
-      if (m === 'mixed_custom_priority') return true;
-      if (m === 'mixed_free_priority') return false;
-      return false;
-    })(),
-    custom_free_priority: document.getElementById('cfg-custom-mode').value === 'mixed_free_priority',
+    custom_priority: false,
+    custom_free_priority: false,
     custom_probe_interval: parseInt(document.getElementById('cfg-custom-probe').value),
     custom_refresh_interval: parseInt(document.getElementById('cfg-custom-refresh').value),
   };

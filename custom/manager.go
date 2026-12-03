@@ -233,14 +233,21 @@ func (m *Manager) probeDisabled() {
 	log.Printf("[custom] 🔍 探测 %d 个禁用的订阅代理", len(disabled))
 
 	probeValidator := m.currentValidator(1)
+	cfg := m.currentConfig()
 	recovered := 0
+	geoFiltered := 0
 	recoveredSubs := make(map[int64]bool)
 	for _, proxy := range disabled {
 		valid, latency, exitIP, exitLocation := probeValidator.ValidateOne(proxy)
 		if valid {
 			latencyMs := int(latency.Milliseconds())
-			m.storage.EnableProxy(proxy.Address)
 			m.storage.UpdateExitInfo(proxy.Address, exitIP, exitLocation, latencyMs)
+			if cfg != nil && !cfg.IsLocationAllowed(exitLocation) {
+				m.storage.DisableProxy(proxy.Address)
+				geoFiltered++
+				continue
+			}
+			m.storage.EnableProxy(proxy.Address)
 			recovered++
 			recoveredSubs[proxy.SubscriptionID] = true
 			log.Printf("[custom] ✅ 代理 %s 恢复可用 (%dms %s)", proxy.Address, latency.Milliseconds(), exitLocation)
@@ -253,8 +260,8 @@ func (m *Manager) probeDisabled() {
 		}
 	}
 
-	if recovered > 0 {
-		log.Printf("[custom] 探测完成：%d/%d 恢复可用", recovered, len(disabled))
+	if recovered > 0 || geoFiltered > 0 {
+		log.Printf("[custom] 探测完成：%d/%d 恢复可用（地理过滤保留禁用 %d 个）", recovered, len(disabled), geoFiltered)
 	}
 }
 
@@ -795,12 +802,18 @@ func (m *Manager) validateCustomProxies(proxies []storage.Proxy, subID int64) in
 	log.Printf("[custom] 🔍 开始验证 %d 个订阅代理", len(proxies))
 
 	validate := m.currentValidator(0)
+	cfg := m.currentConfig()
 	resultCh := validate.ValidateStream(proxies)
-	valid, invalid := 0, 0
+	valid, invalid, geoFiltered := 0, 0, 0
 	for result := range resultCh {
 		if result.Valid {
 			latencyMs := int(result.Latency.Milliseconds())
 			m.storage.UpdateExitInfo(result.Proxy.Address, result.ExitIP, result.ExitLocation, latencyMs)
+			if cfg != nil && !cfg.IsLocationAllowed(result.ExitLocation) {
+				geoFiltered++
+				m.storage.DisableProxy(result.Proxy.Address)
+				continue
+			}
 			m.storage.EnableProxy(result.Proxy.Address)
 			valid++
 		} else {
@@ -814,7 +827,7 @@ func (m *Manager) validateCustomProxies(proxies []storage.Proxy, subID int64) in
 		m.storage.UpdateSubscriptionSuccess(subID)
 	}
 
-	log.Printf("[custom] 验证完成：%d 可用，%d 不可用", valid, invalid)
+	log.Printf("[custom] 验证完成：%d 可用，%d 不可用，%d 地理过滤禁用", valid, invalid, geoFiltered)
 	return valid
 }
 

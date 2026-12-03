@@ -12,7 +12,9 @@ import (
 )
 
 func newProbeTransport(timeout time.Duration) *http.Transport {
+	dialer := &net.Dialer{Timeout: timeout}
 	return &http.Transport{
+		DialContext:           dialer.DialContext,
 		DisableKeepAlives:     true,
 		ForceAttemptHTTP2:     false,
 		MaxConnsPerHost:       1,
@@ -38,14 +40,19 @@ func newHTTPClient(address string, timeout time.Duration) (*http.Client, func(),
 }
 
 func newSOCKS5Client(address string, timeout time.Duration) (*http.Client, func(), error) {
-	dialer, err := proxy.SOCKS5("tcp", address, nil, proxy.Direct)
+	baseDialer := &net.Dialer{Timeout: timeout}
+	dialer, err := proxy.SOCKS5("tcp", address, nil, baseDialer)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	transport := newProbeTransport(timeout)
-	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return dialer.Dial(network, addr)
+	if ctxDialer, ok := dialer.(proxy.ContextDialer); ok {
+		transport.DialContext = ctxDialer.DialContext
+	} else {
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialer.Dial(network, addr)
+		}
 	}
 
 	return &http.Client{

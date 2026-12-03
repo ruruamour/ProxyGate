@@ -859,8 +859,8 @@ func (s *Storage) ReplaceProxy(oldAddress string, newProxy Proxy) error {
 		source = "free"
 	}
 	_, err = tx.Exec(
-		`INSERT INTO proxies (address, protocol, exit_ip, exit_location, latency, quality_grade, status, source)
-		 VALUES (?, ?, ?, ?, ?, ?, 'active', ?)`,
+		`INSERT INTO proxies (address, protocol, exit_ip, exit_location, latency, quality_grade, status, source, last_check)
+		 VALUES (?, ?, ?, ?, ?, ?, 'active', ?, CURRENT_TIMESTAMP)`,
 		newProxy.Address, newProxy.Protocol, newProxy.ExitIP, newProxy.ExitLocation, newProxy.Latency, grade, source,
 	)
 	if err != nil {
@@ -984,7 +984,7 @@ func (s *Storage) GetBatchForHealthCheck(batchSize int, skipSGrade bool, sourceF
 	}
 
 	if skipSGrade {
-		query += ` AND quality_grade != 'S'`
+		query += ` AND (quality_grade != 'S' OR fail_count > 0)`
 	}
 
 	query += ` ORDER BY 
@@ -993,6 +993,53 @@ func (s *Storage) GetBatchForHealthCheck(batchSize int, skipSGrade bool, sourceF
 		LIMIT ?`
 
 	args = append(args, batchSize)
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var proxies []Proxy
+	for rows.Next() {
+		p, err := scanProxy(rows)
+		if err != nil {
+			return nil, err
+		}
+		proxies = append(proxies, *p)
+	}
+	return proxies, nil
+}
+
+// GetStaleSGradeForHealthCheck 获取超过 minAge 未检查的 S 级代理，防止全 S 级池子长期得不到巡检。
+func (s *Storage) GetStaleSGradeForHealthCheck(batchSize int, minAge time.Duration, sourceFilter string) ([]Proxy, error) {
+	if batchSize <= 0 {
+		return nil, nil
+	}
+
+	query := `SELECT ` + proxyColumns + `
+		 FROM proxies
+		 WHERE status IN ('active', 'degraded')
+		   AND fail_count = 0
+		   AND quality_grade = 'S'`
+	args := []interface{}{}
+
+	if sourceFilter != "" {
+		query += ` AND source = ?`
+		args = append(args, sourceFilter)
+	}
+
+	if minAge > 0 {
+		seconds := int(minAge.Seconds())
+		if seconds < 1 {
+			seconds = 1
+		}
+		query += ` AND (last_check IS NULL OR last_check = '' OR last_check <= datetime('now', ?))`
+		args = append(args, fmt.Sprintf("-%d seconds", seconds))
+	}
+
+	query += ` ORDER BY COALESCE(last_check, '1970-01-01') ASC LIMIT ?`
+	args = append(args, batchSize)
+
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
@@ -1071,15 +1118,16 @@ func (s *Storage) DeleteInvalid(maxFailCount int) (int64, error) {
 
 // DeleteBlockedCountries 删除指定国家代码出口的代理
 func (s *Storage) DeleteBlockedCountries(countryCodes []string) (int64, error) {
-	if len(countryCodes) == 0 {
+	codes := config.NormalizeCountryCodes(countryCodes)
+	if len(codes) == 0 {
 		return 0, nil
 	}
 
 	var totalDeleted int64
-	for _, code := range countryCodes {
+	for _, code := range codes {
 		// exit_location 格式：如 "CN Beijing" 或 "CN"（仅国家代码）
 		// 同时匹配 "CODE" 和 "CODE ..." 两种情况（仅删除免费代理）
-		res, err := s.db.Exec(`DELETE FROM proxies WHERE source = 'free' AND (exit_location = ? OR exit_location LIKE ?)`, code, code+" %")
+		res, err := s.db.Exec(`DELETE FROM proxies WHERE source = 'free' AND (UPPER(exit_location) = ? OR UPPER(exit_location) LIKE ?)`, code, code+" %")
 		if err != nil {
 			return totalDeleted, err
 		}
@@ -1094,20 +1142,20 @@ func (s *Storage) DeleteBlockedCountries(countryCodes []string) (int64, error) {
 
 // DeleteNotAllowedCountries 删除不在白名单中的代理
 func (s *Storage) DeleteNotAllowedCountries(allowedCodes []string) (int64, error) {
-	if len(allowedCodes) == 0 {
+	codes := config.NormalizeCountryCodes(allowedCodes)
+	if len(codes) == 0 {
 		return 0, nil
 	}
 
-	// 构建 WHERE 条件：exit_location 不以任何白名单国家代码开头
-	// 即：NOT (exit_location = 'US' OR exit_location LIKE 'US %' OR ...)
-	conditions := make([]string, 0, len(allowedCodes)*2)
-	args := make([]interface{}, 0, len(allowedCodes)*2)
-	for _, code := range allowedCodes {
-		conditions = append(conditions, "exit_location = ?", "exit_location LIKE ?")
+	// 构建 WHERE 条件：exit_location 不以任何白名单国家代码开头（含空值与 UNKNOWN）
+	conditions := make([]string, 0, len(codes)*2)
+	args := make([]interface{}, 0, len(codes)*2)
+	for _, code := range codes {
+		conditions = append(conditions, "UPPER(exit_location) = ?", "UPPER(exit_location) LIKE ?")
 		args = append(args, code, code+" %")
 	}
 
-	query := `DELETE FROM proxies WHERE source = 'free' AND exit_location != '' AND NOT (` + strings.Join(conditions, " OR ") + `)`
+	query := `DELETE FROM proxies WHERE source = 'free' AND NOT (` + strings.Join(conditions, " OR ") + `)`
 	res, err := s.db.Exec(query, args...)
 	if err != nil {
 		return 0, err
@@ -1134,13 +1182,14 @@ func (s *Storage) DeleteWithoutExitInfo() (int64, error) {
 
 // DisableBlockedCountries 禁用订阅代理中属于被屏蔽国家的（不删除）
 func (s *Storage) DisableBlockedCountries(countryCodes []string) (int64, error) {
-	if len(countryCodes) == 0 {
+	codes := config.NormalizeCountryCodes(countryCodes)
+	if len(codes) == 0 {
 		return 0, nil
 	}
 	var total int64
-	for _, code := range countryCodes {
+	for _, code := range codes {
 		res, err := s.db.Exec(
-			`UPDATE proxies SET status = 'disabled' WHERE source = 'custom' AND status = 'active' AND (exit_location = ? OR exit_location LIKE ?)`,
+			`UPDATE proxies SET status = 'disabled' WHERE source = 'custom' AND status = 'active' AND (UPPER(exit_location) = ? OR UPPER(exit_location) LIKE ?)`,
 			code, code+" %",
 		)
 		if err != nil {
@@ -1157,17 +1206,43 @@ func (s *Storage) DisableBlockedCountries(countryCodes []string) (int64, error) 
 
 // DisableNotAllowedCountries 禁用订阅代理中不在白名单的（不删除）
 func (s *Storage) DisableNotAllowedCountries(allowedCodes []string) (int64, error) {
-	if len(allowedCodes) == 0 {
+	codes := config.NormalizeCountryCodes(allowedCodes)
+	if len(codes) == 0 {
 		return 0, nil
 	}
-	conditions := make([]string, 0, len(allowedCodes)*2)
-	args := make([]interface{}, 0, len(allowedCodes)*2)
-	for _, code := range allowedCodes {
-		conditions = append(conditions, "exit_location = ?", "exit_location LIKE ?")
+	conditions := make([]string, 0, len(codes)*2)
+	args := make([]interface{}, 0, len(codes)*2)
+	for _, code := range codes {
+		conditions = append(conditions, "UPPER(exit_location) = ?", "UPPER(exit_location) LIKE ?")
 		args = append(args, code, code+" %")
 	}
-	query := `UPDATE proxies SET status = 'disabled' WHERE source = 'custom' AND status = 'active' AND exit_location != '' AND NOT (` + strings.Join(conditions, " OR ") + `)`
+	query := `UPDATE proxies SET status = 'disabled' WHERE source = 'custom' AND status = 'active' AND NOT (` + strings.Join(conditions, " OR ") + `)`
 	res, err := s.db.Exec(query, args...)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if affected > 0 {
+		s.invalidateSelectionSnapshot()
+	}
+	return affected, err
+}
+
+// TrimWorstFreeProxies 删除指定协议中延迟最高/失败最多的若干免费代理（用于缩容）。
+func (s *Storage) TrimWorstFreeProxies(protocol string, excess int) (int64, error) {
+	if excess <= 0 {
+		return 0, nil
+	}
+	res, err := s.db.Exec(
+		`DELETE FROM proxies
+		 WHERE id IN (
+			SELECT id FROM proxies
+			WHERE source = 'free' AND protocol = ? AND status IN ('active', 'degraded')
+			ORDER BY fail_count DESC, latency DESC, id DESC
+			LIMIT ?
+		 )`,
+		protocol, excess,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -1201,7 +1276,7 @@ func (s *Storage) CountByProtocolAll(protocol string) (int, error) {
 // IncrementFailCount 增加失败次数
 func (s *Storage) IncrementFailCount(address string) error {
 	_, err := s.db.Exec(
-		`UPDATE proxies SET fail_count = fail_count + 1 WHERE address = ?`,
+		`UPDATE proxies SET fail_count = fail_count + 1, last_check = CURRENT_TIMESTAMP WHERE address = ?`,
 		address,
 	)
 	if err == nil {

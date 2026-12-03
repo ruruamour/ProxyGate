@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -78,6 +79,8 @@ func main() {
 	fetch := fetcher.New(cfg.HTTPSourceURL, cfg.SOCKS5SourceURL, sourceMgr)
 	validate := validator.New(cfg.ValidateConcurrency, cfg.ValidateTimeout, cfg.ValidateURL)
 	poolMgr := pool.NewManager(store, cfg)
+	// 启动时按当前地理过滤规则清理不合规代理
+	poolMgr.ApplyGeoFilter()
 	healthChecker := checker.NewHealthChecker(store, validate, cfg, poolMgr)
 	opt := optimizer.NewOptimizer(store, fetch, validate, poolMgr, cfg)
 
@@ -357,6 +360,7 @@ func smartFetchAndFill(fetch *fetcher.Fetcher, validate *validator.Validator, st
 	var addedCount atomic.Int32
 	var validCount atomic.Int32
 	var rejectedFull atomic.Int32
+	var rejectedGeo atomic.Int32
 
 	// 入池处理函数（两个协程共用）
 	processResult := func(result validator.Result) {
@@ -387,6 +391,8 @@ func smartFetchAndFill(fetch *fetcher.Fetcher, validate *validator.Validator, st
 			addedCount.Add(1)
 		} else if reason == "slots_full" {
 			rejectedFull.Add(1)
+		} else if reason == "geo_blocked" {
+			rejectedGeo.Add(1)
 		}
 	}
 
@@ -453,9 +459,9 @@ func smartFetchAndFill(fetch *fetcher.Fetcher, validate *validator.Validator, st
 
 	// 最终状态
 	finalStatus, _ := poolMgr.GetStatus()
-	log.Printf("[main] 填充完成: 验证%d 通过%d 入池%d | 拒绝[满:%d] | 最终: %s HTTP=%d SOCKS5=%d",
+	log.Printf("[main] 填充完成: 验证%d 通过%d 入池%d | 拒绝[满:%d 地理:%d] | 最终: %s HTTP=%d SOCKS5=%d",
 		scheduledCount, validCount.Load(), addedCount.Load(),
-		rejectedFull.Load(),
+		rejectedFull.Load(), rejectedGeo.Load(),
 		finalStatus.State, finalStatus.HTTP, finalStatus.SOCKS5)
 }
 
@@ -487,12 +493,11 @@ func startStatusMonitor(ctx context.Context, poolMgr *pool.Manager, fetch *fetch
 
 // watchConfigChanges 监听配置变更
 func watchConfigChanges(ctx context.Context, configChanged <-chan struct{}, poolMgr *pool.Manager) {
-	var oldSize int
-	var oldRatio float64
-
 	cfg := config.Get()
-	oldSize = cfg.PoolMaxSize
-	oldRatio = cfg.PoolHTTPRatio
+	oldSize := cfg.PoolMaxSize
+	oldRatio := cfg.PoolHTTPRatio
+	oldBlocked := config.NormalizeCountryCodes(cfg.BlockedCountries)
+	oldAllowed := config.NormalizeCountryCodes(cfg.AllowedCountries)
 
 	for {
 		select {
@@ -506,6 +511,15 @@ func watchConfigChanges(ctx context.Context, configChanged <-chan struct{}, pool
 				poolMgr.AdjustForConfigChange(oldSize, oldRatio)
 				oldSize = newCfg.PoolMaxSize
 				oldRatio = newCfg.PoolHTTPRatio
+			}
+
+			newBlocked := config.NormalizeCountryCodes(newCfg.BlockedCountries)
+			newAllowed := config.NormalizeCountryCodes(newCfg.AllowedCountries)
+			if !slices.Equal(oldBlocked, newBlocked) || !slices.Equal(oldAllowed, newAllowed) {
+				log.Printf("[config] 🌍 地理过滤变更检测: 允许=%v 屏蔽=%v", newAllowed, newBlocked)
+				poolMgr.ApplyGeoFilter()
+				oldBlocked = newBlocked
+				oldAllowed = newAllowed
 			}
 		}
 	}
